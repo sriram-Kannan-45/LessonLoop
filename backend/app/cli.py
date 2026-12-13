@@ -21,11 +21,12 @@ async def calibrate(settings, split, output):
             or any(row["status"] == "RUNNING" for row in repo.memory()["experiments"])):
         raise WorkflowError("WORKSPACE_BUSY", "Wait for active runs and prompt comparisons before starting evaluator calibration.")
     ai = LessonAI(settings)
-    report = {"dataset_version": DATASET_VERSION, "split": split, "started_at": now(), "provider": "gemini",
+    primary_label = "Groq" if ai.primary_provider == "groq" else "Gemini"
+    report = {"dataset_version": DATASET_VERSION, "split": split, "started_at": now(), "provider": ai.primary_provider,
               "model": ai.evaluator_model, "rubric_version": RUBRIC["version"], "rubric_sha256": RUBRIC["content_sha256"],
               "evaluator_prompt_version": PROMPTS["evaluator_version"], "source_pack_version": SOURCE_PACK["version"],
               "evaluation_groups": [list(group) for group in EVALUATION_GROUPS],
-              "provider_note": "Model field is the configured Gemini primary. Actual provider/model per group is in usage; quota fallback can use Groq.",
+              "provider_note": f"Model field is the configured {primary_label} primary. Actual provider/model per group is in usage; fallback is recorded per response.",
               "cases": [], "note": "Small authored dataset. Holdout is excluded from prompt comparisons. Report actual disagreements; do not treat format validation as correctness."}
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)

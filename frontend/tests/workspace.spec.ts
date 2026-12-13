@@ -287,3 +287,13 @@ test('sends the chosen native teaching language with the lesson request', async 
   await page.getByRole('button',{name:'Generate lesson',exact:true}).click()
   expect((await posted).postDataJSON().language).toBe('ta')
 })
+
+
+test('displays Groq as primary without Gemini quota backup card when configured', async ({ page }) => {
+  await mocks(page)
+  await page.route('**/api/workspace', route => route.fulfill({ json: { ...workspace, provider: 'groq', generator_model: 'qwen/qwen3.8-27b', evaluator_model: 'qwen/qwen3.8-27b', fallback: null } }))
+  await page.goto('/')
+  await expect(page.getByText('Groq is primary. Separate calls can still share mistakes.')).toBeVisible()
+  await expect(page.getByText('Groq quota fallback')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Generate lesson', exact: true })).toBeEnabled()
+})

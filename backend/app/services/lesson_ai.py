@@ -39,11 +39,16 @@ class WorkflowError(Exception):
 
 
 class LessonAI:
-    """Separate role calls with Gemini, Groq and optional local-router fallback."""
+    """Separate role calls with Gemini or Groq primary and configured fallback."""
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.generator_model = settings.gemini_model or ""
-        self.evaluator_model = settings.gemini_evaluator_model or settings.gemini_model or ""
+        self.primary_provider = settings.primary_provider
+        if self.primary_provider == "groq":
+            self.generator_model = settings.groq_model or ""
+            self.evaluator_model = settings.groq_evaluator_model or settings.groq_model or ""
+        else:
+            self.generator_model = settings.gemini_model or ""
+            self.evaluator_model = settings.gemini_evaluator_model or settings.gemini_model or ""
         self._quota = {}
         self._groq_last_request = {}
         self._groq_unavailable = {}
@@ -62,6 +67,8 @@ class LessonAI:
 
     async def call(self, model, instructions, data, schema, on_retry: Callable | None = None, retry_limit=None, json_mode=False, on_provider_event=None):
         role = "generation" if schema is Lesson else "evaluation"
+        if self.primary_provider == "groq":
+            return await self._call_primary_groq(model, instructions, data, schema, role, on_retry, retry_limit, json_mode, on_provider_event)
         quota = self._quota.get(model)
         if quota and quota["until"] > time.time():
             return await self._fallback(model, instructions, data, schema, quota, on_retry, retry_limit, json_mode, on_provider_event)
@@ -97,7 +104,7 @@ class LessonAI:
             try:
                 async with asyncio.timeout(self.settings.workflow_timeout_seconds):
                     value, usage = await request_freellm(self.settings, model, instructions, data, schema)
-                usage.update(role=role, fallback=True, primary_provider="gemini", primary_model=primary_model, fallback_reason=reason)
+                usage.update(role=role, fallback=True, primary_provider=self.primary_provider, primary_model=primary_model, fallback_reason=reason)
                 if on_provider_event:
                     on_provider_event({"type": "PROVIDER_USED", "provider": "freellm", "model": usage["model"], "role": role})
                 return self.redact(value), self.redact(usage)
@@ -113,34 +120,44 @@ class LessonAI:
                 continue
             raise WorkflowError(error.code, self.redact(error.message), self.redact(error.diagnostics or {})) from None
 
-    async def _fallback(self, primary_model, instructions, data, schema, quota, on_retry, retry_limit, json_mode, on_provider_event):
-        role = "generation" if schema is Lesson else "evaluation"
-        model = (self.settings.groq_evaluator_model or self.settings.groq_model) if role == "evaluation" else self.settings.groq_model
-        cooldown = self._groq_unavailable.get(model)
-        if self.freellm_configured and (not self.fallback_configured or cooldown and cooldown["until"] > time.time()):
-            return await self._call_freellm(primary_model, instructions, data, schema, cooldown["reason"] if cooldown else "RATE_LIMIT_OR_QUOTA", "groq" if cooldown else "gemini", on_retry, retry_limit, on_provider_event)
-        if not self.fallback_configured or not model:
-            message = quota["message"]
-            if self.settings.groq_fallback_enabled:
-                message += " To enable automatic backup, set GROQ_API_KEY in backend/.env and restart the backend."
-            raise WorkflowError("RATE_LIMIT_OR_QUOTA", message, {**quota["diagnostics"], "fallback_configured": False})
-        event = {"type": "PROVIDER_FALLBACK", "from_provider": "gemini", "from_model": primary_model,
-                 "provider": "groq", "model": model, "role": role, "reason": "RATE_LIMIT_OR_QUOTA", "gemini_retry_at": quota["until"]}
-        if on_provider_event:
-            on_provider_event(event)
+    async def _call_primary_groq(self, model, instructions, data, schema, role, on_retry, retry_limit, json_mode, on_provider_event):
+        if not self.settings.groq_api_key or not model:
+            raise WorkflowError("NOT_CONFIGURED", "Add GROQ_API_KEY and GROQ_MODEL to backend/.env, then restart the backend.")
+        return await self._call_groq_or_freellm(model, model, instructions, data, schema, role, on_retry, retry_limit, json_mode, on_provider_event, fallback=False)
+
+    async def _call_groq_or_freellm(self, primary_model, groq_model, instructions, data, schema, role, on_retry, retry_limit, json_mode, on_provider_event, fallback=False, quota=None):
+        cooldown = self._groq_unavailable.get(groq_model)
+        if self.freellm_configured and cooldown and cooldown["until"] > time.time():
+            return await self._call_freellm(primary_model, instructions, data, schema, cooldown["reason"], "groq", on_retry, retry_limit, on_provider_event)
+        if fallback and on_provider_event:
+            on_provider_event({"type": "PROVIDER_FALLBACK", "from_provider": "gemini", "from_model": primary_model,
+                               "provider": "groq", "model": groq_model, "role": role, "reason": "RATE_LIMIT_OR_QUOTA", "gemini_retry_at": quota["until"]})
         try:
-            value, usage = await self._call_groq(model, instructions, data, schema, on_retry, retry_limit, json_mode, on_provider_event)
+            value, usage = await self._call_groq(groq_model, instructions, data, schema, on_retry, retry_limit, json_mode, on_provider_event)
         except WorkflowError as exc:
             groq_json_failure = exc.code == "INVALID_REQUEST" and (exc.diagnostics or {}).get("provider_error_code") == "json_validate_failed"
             if not self.freellm_configured or not (groq_json_failure or exc.code in {"RATE_LIMIT_OR_QUOTA", "OUTPUT_TRUNCATED", *TRANSIENT_FAILURES}):
                 raise
-            self._groq_unavailable[model] = {"until": time.time() + 300, "reason": exc.code}
+            self._groq_unavailable[groq_model] = {"until": time.time() + 300, "reason": exc.code}
             return await self._call_freellm(primary_model, instructions, data, schema, exc.code, "groq", on_retry, retry_limit, on_provider_event)
-        usage.update(role=role, fallback=True, primary_provider="gemini", primary_model=primary_model,
-                     fallback_reason="RATE_LIMIT_OR_QUOTA", gemini_retry_at=quota["until"])
+        usage.update(role=role, fallback=fallback)
+        if fallback:
+            usage.update(primary_provider="gemini", primary_model=primary_model, fallback_reason="RATE_LIMIT_OR_QUOTA", gemini_retry_at=quota["until"])
         if on_provider_event:
             on_provider_event({"type": "PROVIDER_USED", "provider": "groq", "model": usage["model"], "role": role})
         return value, usage
+
+    async def _fallback(self, primary_model, instructions, data, schema, quota, on_retry, retry_limit, json_mode, on_provider_event):
+        role = "generation" if schema is Lesson else "evaluation"
+        model = (self.settings.groq_evaluator_model or self.settings.groq_model) if role == "evaluation" else self.settings.groq_model
+        if not self.fallback_configured or not model:
+            if self.freellm_configured:
+                return await self._call_freellm(primary_model, instructions, data, schema, "RATE_LIMIT_OR_QUOTA", "gemini", on_retry, retry_limit, on_provider_event)
+            message = quota["message"]
+            if self.settings.groq_fallback_enabled:
+                message += " To enable automatic backup, set GROQ_API_KEY in backend/.env and restart the backend."
+            raise WorkflowError("RATE_LIMIT_OR_QUOTA", message, {**quota["diagnostics"], "fallback_configured": False})
+        return await self._call_groq_or_freellm(primary_model, model, instructions, data, schema, role, on_retry, retry_limit, json_mode, on_provider_event, fallback=True, quota=quota)
 
     async def _call_groq(self, model, instructions, data, schema, on_retry, retry_limit, json_mode, on_provider_event):
         from app.services.groq import request_groq

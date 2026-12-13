@@ -26,6 +26,16 @@ def runtime(request):
     return request.app.state.runtime
 
 
+def primary_provider(current):
+    return getattr(current.ai, "primary_provider", current.settings.primary_provider)
+
+
+def primary_configured(current):
+    primary = primary_provider(current)
+    key = current.settings.groq_api_key if primary == "groq" else current.settings.gemini_api_key
+    return bool(key and current.ai.generator_model and current.ai.evaluator_model)
+
+
 def local_only(request):
     config = runtime(request).settings
     origin = request.headers.get("origin")
@@ -48,21 +58,30 @@ def find_run(current, run_id):
 @router.get("/workspace")
 async def workspace(request: Request):
     current = runtime(request)
+    primary = primary_provider(current)
+    provider_note = (
+        "Groq is primary. FreeLLM can continue after Groq quota, truncated output or temporary service failures. Actual providers are recorded per response; judges can still share mistakes."
+        if primary == "groq" else
+        "Gemini is primary. Groq is used only when Gemini reports a quota/rate limit. FreeLLM can continue after Groq quota, truncated output or temporary service failures. Actual providers are recorded per response; judges can still share mistakes."
+    )
+    fallback = None if primary == "groq" else {
+        "provider": "groq", "enabled": current.settings.groq_fallback_enabled,
+        "configured": bool(current.settings.groq_api_key and current.settings.groq_model),
+        "generator_model": current.settings.groq_model,
+        "evaluator_model": current.settings.groq_evaluator_model or current.settings.groq_model,
+        "min_interval_seconds": current.settings.groq_min_interval_seconds,
+    }
     return {"languages": LANGUAGES, "source_pack": {"id": "auto", "version": "resolved-per-run", "sources": [],
                             "review_note": "References are collected for the entered topic when a run starts. They are not human-reviewed."},
             "rubric": topic_rubric("the selected topic"), "learner_profile": LEARNER,
             "learner_preset": "india_beginner", "generator_model": current.ai.generator_model,
-            "evaluator_model": current.ai.evaluator_model, "provider": "gemini", "max_retries": 2,
-            "provider_note": "Gemini is primary. Groq is used only when Gemini reports a quota/rate limit. FreeLLM can continue after Groq quota, truncated output or temporary service failures. Actual providers are recorded per response; judges can still share mistakes.",
+            "evaluator_model": current.ai.evaluator_model, "provider": primary, "max_retries": 2,
+            "provider_note": provider_note,
             "evaluation_groups": 3,
             "technical_retries": current.settings.technical_retries,
-            "fallback": {"provider": "groq", "enabled": current.settings.groq_fallback_enabled,
-                         "configured": bool(current.settings.groq_api_key and current.settings.groq_model),
-                         "generator_model": current.settings.groq_model,
-                         "evaluator_model": current.settings.groq_evaluator_model or current.settings.groq_model,
-                         "min_interval_seconds": current.settings.groq_min_interval_seconds},
+            "fallback": fallback,
             "freellm": {"configured": bool(current.settings.freellm_fallback_enabled and current.settings.freellm_api_key and current.settings.freellm_model), "model": current.settings.freellm_model, "provider": "freellm"},
-            "configured": bool(current.settings.gemini_api_key and current.ai.generator_model and current.ai.evaluator_model),
+            "configured": primary_configured(current),
             "busy": current.busy, "active_prompt_version": PROMPTS["topic_generator_version"],
             "topic_mode": "dynamic", "reference_mode": "Public Wikipedia excerpts collected and frozen per topic; not human-reviewed.",
             "improvement_categories": list(INSTRUCTIONS), "demo_enabled": current.settings.app_env == "development"}
@@ -78,10 +97,12 @@ async def create_run(body: RunRequest, request: Request):
             body.topic = body.topic.replace(secret.get_secret_value(), "[redacted]")
     if body.reference_pack_id != "auto" and not supports_topic(body.topic, body.reference_pack_id):
         body.reference_pack_id = "auto"  # Older clients can still request a new subject.
-    if not current.settings.gemini_api_key or not current.ai.generator_model or not current.ai.evaluator_model:
-        raise ApiProblem(503, "NOT_CONFIGURED", "Add the Gemini API key and model to backend/.env and restart the backend.")
+    primary = primary_provider(current)
+    if not primary_configured(current):
+        missing = "GROQ_API_KEY and GROQ_MODEL" if primary == "groq" else "the Gemini API key and model"
+        raise ApiProblem(503, "NOT_CONFIGURED", f"Add {missing} to backend/.env and restart the backend.")
     try:
-        run_id = current.repository.create_run(body, current.ai.generator_model, current.ai.evaluator_model)
+        run_id = current.repository.create_run(body, current.ai.generator_model, current.ai.evaluator_model, primary)
     except sqlite3.IntegrityError:
         raise ApiProblem(409, "WORKSPACE_BUSY", "A run is already active. Wait for it to finish.") from None
     current.start_run(run_id)
@@ -159,8 +180,11 @@ async def improve(body: ImprovementRequest, request: Request):
         raise ApiProblem(422, "MORE_EVIDENCE_NEEDED", "This category needs failures from at least two independent completed runs; retries within one run count only once.")
     if len(current.repository.active_prompt()["memory_ids"]) >= 4:
         raise ApiProblem(409, "MEMORY_LIMIT", "Four instructions are already loaded. Roll back to a smaller validated prompt before adding another.")
-    if not current.settings.gemini_api_key:
-        raise ApiProblem(503, "NOT_CONFIGURED", "Add the Gemini key and model before running a paid comparison.")
+    primary = primary_provider(current)
+    key = current.settings.groq_api_key if primary == "groq" else current.settings.gemini_api_key
+    if not key:
+        label = "Groq" if primary == "groq" else "Gemini"
+        raise ApiProblem(503, "NOT_CONFIGURED", f"Add the {label} key and model before running a paid comparison.")
     experiment_id = current.repository.create_experiment(body.category, INSTRUCTIONS[body.category], supports, DATASET_VERSION)
     current.start_improvement(experiment_id)
     return {"id": experiment_id, "status": "RUNNING"}

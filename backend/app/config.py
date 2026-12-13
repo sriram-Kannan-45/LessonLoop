@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -18,6 +19,7 @@ class Settings(BaseSettings):
     backend_host: str = "127.0.0.1"
     backend_port: int = Field(default=8000, ge=1, le=65535)
     frontend_origin: str = "http://localhost:5173"
+    primary_provider: Literal["gemini", "groq"] = "gemini"
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
     gemini_evaluator_model: str | None = None
@@ -36,6 +38,13 @@ class Settings(BaseSettings):
     workflow_timeout_seconds: float = Field(default=90, gt=0, le=180)
     technical_retries: int = Field(default=2, ge=0, le=2)
     database_path: Path = ENV_FILE.parent / "data" / "lessonloop.sqlite3"
+
+    @field_validator("primary_provider", mode="before")
+    @classmethod
+    def normalize_primary_provider(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower() or "gemini"
+        return value
 
     @field_validator("gemini_api_key", "gemini_model", "gemini_evaluator_model", "groq_api_key", "groq_evaluator_model", "freellm_api_key", "freellm_evaluator_model", mode="before")
     @classmethod

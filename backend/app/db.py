@@ -132,7 +132,7 @@ class Repository:
             rows = conn.execute("SELECT * FROM memory_instructions WHERE status='active' AND topic=? AND learner_profile=? ORDER BY created_at DESC LIMIT 4", (topic, learner)).fetchall()
         return [decode_row(row) for row in rows if row["id"] in prompt["memory_ids"]]
 
-    def create_run(self, request, generator_model, evaluator_model):
+    def create_run(self, request, generator_model, evaluator_model, provider="gemini"):
         from app.topics import pending_pack, topic_rubric
 
         legacy = request.reference_pack_id in {"auto", SOURCE_PACK["id"]} and supports_topic(request.topic, SOURCE_PACK["id"])
@@ -156,9 +156,9 @@ class Repository:
                 conn.execute("INSERT OR IGNORE INTO prompt_versions VALUES(?,?,?,0,?,?)", (prompt["version"], prompt["instructions"], PROMPTS["topic_generator_version"] if memory else None, encode(prompt["memory_ids"]), now()))
             conn.execute("""INSERT INTO runs(id,topic,learner_profile,status,stage,started_at,
              source_pack_version,source_snapshot_json,rubric_version,rubric_snapshot_json,
-             generator_prompt_version,evaluator_prompt_version,generator_model,evaluator_model,
-             selected_memory_json,demo_error,language) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (run_id, request.topic, request.learner_profile, "RUNNING", "QUEUED", now(), source_pack["version"], encode(source_pack), rubric["version"], encode(rubric), prompt["version"], (PROMPTS["evaluator_version"] if legacy else PROMPTS["topic_evaluator_version"]) + ("-" + request.language + "-v1" if request.language != "en" else ""), generator_model, evaluator_model, encode(memory), int(request.demo_error), request.language))
+             generator_prompt_version,evaluator_prompt_version,generator_model,evaluator_model,provider,
+             selected_memory_json,demo_error,language) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         (run_id, request.topic, request.learner_profile, "RUNNING", "QUEUED", now(), source_pack["version"], encode(source_pack), rubric["version"], encode(rubric), prompt["version"], (PROMPTS["evaluator_version"] if legacy else PROMPTS["topic_evaluator_version"]) + ("-" + request.language + "-v1" if request.language != "en" else ""), generator_model, evaluator_model, provider, encode(memory), int(request.demo_error), request.language))
         self.event(run_id, "QUEUED", "Run accepted. Up to three drafts; every mandatory check must pass.")
         return run_id
 
